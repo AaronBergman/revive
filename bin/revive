@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""revive: bring back the terminals Cursor had open when it last quit.
+
+Each window's terminals come back in the same editor groups / tab order / panel splits, with
+their scrollback, cwd and venv; Claude Code sessions are resumed (and told to continue if the
+shutdown interrupted them); a command that was killed is shown and left on the command line.
+
+    revive          restore the last session's terminals (opens Cursor first if needed)
+    revive list     show what was open in recent sessions, without restoring anything
+    revive again    restore the most recent session even if it was already revived
+
+Works from any terminal, inside Cursor or not. The Cursor extension does the actual work; this
+asks it to (via ~/.revive/requests) and reports what happened.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+REVIVE_HOME = Path(os.environ.get("REVIVE_HOME", Path.home() / ".revive"))
+CURSOR_APP = os.environ.get("REVIVE_CURSOR_APP", "Cursor")
+WAIT_SECONDS = 150          # how long to wait for Cursor to pick up the request
+SAME_QUIT_WINDOW_S = 600    # windows that ended within this long of the newest one count as the same quit
+NO_OPEN = os.environ.get("REVIVE_NO_OPEN") == "1"  # tests: never open/raise windows of the real Cursor
+
+DIM, RST, BOLD, CYAN, YEL, RED, GRN = "\033[2m", "\033[0m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m"
+if not sys.stdout.isatty():
+    DIM = RST = BOLD = CYAN = YEL = RED = GRN = ""
+
+
+def ps_table():
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,lstart="], capture_output=True, text=True).stdout
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            try:
+                table[int(parts[0])] = datetime.strptime(" ".join(parts[1].split()), "%a %b %d %H:%M:%S %Y").timestamp() * 1000
+            except ValueError:
+                pass
+    return table
+
+
+def alive(table, pid, start):
+    if not pid or pid not in table:
+        return False
+    return not start or abs(table[pid] - start) < 2000
+
+
+def load_runs():
+    runs = []
+    for f in (REVIVE_HOME / "windows").glob("*.json"):
+        try:
+            s = json.loads(f.read_text())
+            if s.get("terminals") is not None:
+                runs.append(s)
+        except (OSError, ValueError):
+            pass
+    return sorted(runs, key=lambda s: s.get("updatedAt", 0), reverse=True)
+
+
+def when(ms):
+    if not ms:
+        return "?"
+    d = datetime.fromtimestamp(ms / 1000)
+    today = datetime.now().date()
+    day = "today" if d.date() == today else ("yesterday" if (today - d.date()).days == 1 else d.strftime("%a %b %-d"))
+    return f"{d.strftime('%-I:%M %p').lower()} {day}"
+
+
+def where(s):
+    w = s.get("workspace") or {}
+    p = w.get("workspaceFile") or w.get("folder") or w.get("uri") or "?"
+    home = str(Path.home())
+    return "~" + p[len(home):] if p.startswith(home) else p
+
+
+def describe(t):
+    a = t.get("agent")
+    if a and a.get("kind") == "claude":
+        st = a.get("status") or "?"
+        tasks = a.get("tasks") or []
+        extra = f", {len(tasks)} task{'s' if len(tasks) != 1 else ''} running" if tasks else ""
+        mark = f"{YEL}working{RST}" if st == "busy" else st
+        return f"claude · {mark}{extra}"
+    if a:
+        return a.get("kind")
+    fg = t.get("fg")
+    if fg:
+        return f"{RED}running{RST} {(fg.get('typed') or fg.get('cmd') or '')[:70]}"
+    return f"{DIM}shell{RST}"
+
+
+def classify(runs, table):
+    live, cands, done = [], [], []
+    for s in runs:
+        if s.get("supersededBy"):
+            continue
+        win = s.get("window") or {}
+        if alive(table, win.get("extHostPid"), win.get("extHostStart")):
+            live.append(s)
+            continue
+        dead = [t for t in s["terminals"].values() if not alive(table, t.get("shellPid"), t.get("shellStart"))]
+        if not dead:
+            continue
+        (done if s.get("revivedAt") else cands).append((s, dead))
+    return live, cands, done
+
+
+def pick_targets(cands):
+    # newest ended session per workspace, and only the ones that ended together with the newest
+    if not cands:
+        return []
+    newest = cands[0][0]["updatedAt"]
+    seen, out = set(), []
+    for s, dead in cands:
+        k = s["workspace"]["key"]
+        if k in seen or newest - s["updatedAt"] > SAME_QUIT_WINDOW_S * 1000:
+            continue
+        seen.add(k)
+        out.append((s, dead))
+    return out
+
+
+def print_session(s, dead, header):
+    print(f"{BOLD}{header}{RST} {where(s)} {DIM}· last seen {when(s['updatedAt'])}{RST}")
+    order = {}
+    for g in (s.get("editor") or {}).get("groups") or []:
+        for tab in g.get("tabs") or []:
+            if tab.get("term"):
+                order.setdefault(tab["term"], (0, g.get("viewColumn", 0), len(order)))
+    for i, pt in enumerate((s.get("panel") or {}).get("tabs") or []):
+        for k in pt.get("terms") or []:
+            order.setdefault(k, (1, i, len(order)))
+    for t in sorted(dead, key=lambda t: order.get(t["key"], (2, 0, 0))):
+        loc = order.get(t["key"])
+        place = f"group {loc[1]}" if loc and loc[0] == 0 else "panel"
+        print(f"   {DIM}{place:>8}{RST}  {t.get('name') or '(terminal)'}  {DIM}—{RST} {describe(t)}")
+
+
+def cursor_running():
+    return subprocess.run(["/usr/bin/pgrep", "-xq", CURSOR_APP]).returncode == 0
+
+
+def clean_env():
+    # Cursor launched from this process would inherit its environment. Run from inside a Claude Code
+    # session (CLAUDECODE, CLAUDE_CODE_SESSION_ID, ...), every claude in the revived terminals would
+    # then think it is a child session (no transcript, no status file). A Dock-like minimal env makes
+    # Cursor resolve the login-shell environment itself, as it does when launched normally.
+    keep = ("HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return env
+
+
+def open_window(s):
+    w = s.get("workspace") or {}
+    target = w.get("workspaceFile") or w.get("folder")
+    args = ["/usr/bin/open", "-a", CURSOR_APP] + ([target] if target else [])
+    subprocess.run(args, check=False, env=clean_env())
+
+
+def main():
+    args = [a for a in sys.argv[1:]]
+    mode = args[0] if args else "restore"
+    if mode in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if mode not in ("restore", "list", "ls", "again"):
+        print(f"revive: unknown command {mode!r} (try: revive, revive list, revive again)")
+        return 2
+    if not (REVIVE_HOME / "windows").exists():
+        print("revive: no snapshots yet. Is the Revive extension installed in Cursor? (see ~/revive/README.md)")
+        return 1
+
+    table = ps_table()
+    runs = load_runs()
+    live, cands, done = classify(runs, table)
+
+    if mode in ("list", "ls"):
+        if live:
+            for s in live:
+                n = len(s["terminals"])
+                print(f"{GRN}●{RST} {where(s)} {DIM}is open now with {n} terminal{'s' if n != 1 else ''} (snapshotting){RST}")
+        for s, dead in cands[:6]:
+            print_session(s, dead, f"{CYAN}⟲ can revive{RST}")
+        for s, dead in done[:3]:
+            print_session(s, dead, f"{DIM}✓ revived {when(s.get('revivedAt'))}{RST}")
+        if not (live or cands or done):
+            print("revive: nothing recorded yet.")
+        return 0
+
+    if mode == "again":
+        pool = sorted(cands + done, key=lambda c: c[0]["updatedAt"], reverse=True)
+        targets = pick_targets(pool)
+    else:
+        targets = pick_targets(cands)
+
+    if not targets:
+        if done and mode != "again":
+            s, dead = done[0]
+            print(f"revive: the last session ({where(s)}, {len(dead)} terminals, last seen {when(s['updatedAt'])}) "
+                  f"was already revived {when(s.get('revivedAt'))}. Run {BOLD}revive again{RST} to do it again.")
+        elif live:
+            n = sum(len(s["terminals"]) for s in live)
+            print(f"revive: nothing to revive; Cursor is running and its {n} terminal{'s' if n != 1 else ''} are still alive.")
+        else:
+            print("revive: nothing to revive (no ended Cursor session with terminals that are gone).")
+        return 0
+
+    for s, dead in targets:
+        print_session(s, dead, f"{CYAN}⟲ reviving{RST}")
+
+    in_cursor = os.environ.get("TERM_PROGRAM") == "vscode"
+    first_cmd = os.environ.get("REVIVE_NCMD") == "1"
+    reqs = []
+    for s, dead in targets:
+        rid = f"req-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        req = {
+            "id": rid, "createdAt": int(time.time() * 1000), "workspaceKey": s["workspace"]["key"], "runId": s["runId"],
+            "again": mode == "again",
+            "requester": {"shellPid": os.getppid(), "inCursor": in_cursor, "closeAfter": in_cursor and first_cmd},
+        }
+        f = REVIVE_HOME / "requests" / f"{rid}.json"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(req))
+        tmp.rename(f)
+        reqs.append((rid, s))
+
+    # Open the window (starting Cursor if needed), or bring it to the front if it's already open, so
+    # the revived terminals are what you see next.
+    running = cursor_running()
+    if not NO_OPEN:
+        for _, s in reqs:
+            open_window(s)
+        if not running:
+            print(f"{DIM}starting Cursor…{RST}")
+
+    pending = {rid: s for rid, s in reqs}
+    spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    t0 = time.time()
+    results = {}
+    while pending and time.time() - t0 < WAIT_SECONDS:
+        for rid in list(pending):
+            rf = REVIVE_HOME / "requests" / f"{rid}.result.json"
+            if rf.exists():
+                try:
+                    results[rid] = json.loads(rf.read_text())
+                    rf.unlink()
+                except (OSError, ValueError):
+                    continue
+                pending.pop(rid)
+        if pending and sys.stdout.isatty():
+            sys.stdout.write(f"\r{DIM}{spin[int(time.time() * 10) % 10]} waiting for Cursor to restore {len(pending)} window{'s' if len(pending) != 1 else ''}… {int(time.time() - t0)}s{RST}\033[K")
+            sys.stdout.flush()
+        time.sleep(0.15)
+    if sys.stdout.isatty():
+        sys.stdout.write("\r\033[K")
+
+    rc = 0
+    for rid, s in reqs:
+        r = results.get(rid)
+        if r is None:
+            rc = 1
+            print(f"{RED}✗{RST} {where(s)}: Cursor didn't pick up the request within {WAIT_SECONDS}s. "
+                  f"Is the Revive extension installed and enabled? You can also run “Revive: Restore terminals from the last session” "
+                  f"from Cursor's command palette.")
+            try:
+                (REVIVE_HOME / "requests" / f"{rid}.json").unlink()
+            except OSError:
+                pass
+            continue
+        if not r.get("ok"):
+            rc = 1
+            print(f"{RED}✗{RST} {where(s)}: {r.get('message')}")
+            continue
+        n = r.get("restored", 0)
+        bits = []
+        if r.get("claude"):
+            bits.append(f"{r['claude']} Claude session{'s' if r['claude'] != 1 else ''} resumed"
+                        + (f" ({r['continued']} told to continue)" if r.get("continued") else ""))
+        if r.get("killed"):
+            bits.append(f"{len(r['killed'])} killed command{'s' if len(r['killed']) != 1 else ''} put back on the command line")
+        print(f"{GRN}✓{RST} {where(s)}: revived {n} terminal{'s' if n != 1 else ''}" + (f" · {'; '.join(bits)}" if bits else "")
+              if n else f"{DIM}·{RST} {where(s)}: {r.get('message')}")
+        for note in (r.get("notes") or []) if n else []:
+            print(f"   {YEL}●{RST} {note}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

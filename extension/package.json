@@ -1,0 +1,39 @@
+{
+  "name": "revive",
+  "displayName": "Revive Terminals",
+  "description": "Snapshots every terminal (layout, cwd, venv, scrollback, running commands, Claude Code sessions) every few seconds and restores them after Cursor quits.",
+  "version": "0.1.0",
+  "publisher": "aaronbergman",
+  "license": "MIT",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/AaronBergman/revive" },
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./src/extension.js",
+  "activationEvents": ["onStartupFinished", "onUri"],
+  "enabledApiProposals": ["terminalDataWriteEvent", "terminalDimensions"],
+  "contributes": {
+    "commands": [
+      { "command": "revive.restore", "title": "Revive: Restore terminals from the last session" },
+      { "command": "revive.restorePick", "title": "Revive: Restore terminals from an earlier session..." },
+      { "command": "revive.snapshotNow", "title": "Revive: Snapshot terminals now" },
+      { "command": "revive.openSnapshot", "title": "Revive: Open this window's current snapshot" }
+    ],
+    "configuration": {
+      "title": "Revive",
+      "properties": {
+        "revive.promptOnStartup": { "type": "boolean", "default": true, "description": "When a window opens and its previous session ended with terminals that are now gone, offer to revive them." },
+        "revive.offerWithinHours": { "type": "number", "default": 72, "description": "Only offer (on startup) sessions that ended within this many hours." },
+        "revive.intervalSeconds": { "type": "number", "default": 3, "description": "How often to snapshot terminals." },
+        "revive.scrollbackLines": { "type": "number", "default": 0, "description": "Lines of scrollback to keep per terminal (0 = terminal.integrated.scrollback)." },
+        "revive.continueInterrupted": { "type": "boolean", "default": true, "description": "When a Claude Code session was mid-turn or had processes running, resume it with the continue prompt." },
+        "revive.continuePrompt": { "type": "string", "default": "The whole IDE (Cursor) and every terminal in it were shut down at {when}, and have just been reinstated; this conversation was resumed automatically by the `revive` tool. {details}Please continue where you left off, including by reinstating any monitors, background shells, or other processes you were running before (check first whether each is still needed).", "description": "Prompt sent to interrupted Claude Code sessions. {when} = shutdown time, {details} = what was interrupted." },
+        "revive.agentStaggerSeconds": { "type": "number", "default": 2.5, "description": "Delay between starting successive agent sessions in one restore (so dozens of agents don't start at the same instant)." },
+        "revive.maxAutoStartAgents": { "type": "number", "default": 40, "description": "Most agent sessions one restore starts by itself. Beyond this, their terminals still come back (banner, cwd, scrollback) with the resume command pre-filled on the command line instead of run." }
+      }
+    }
+  },
+  "dependencies": {
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0"
+  }
+}
